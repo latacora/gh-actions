@@ -42,20 +42,22 @@ outputs:
     description: >-
       Routing domains on the interface afterwards. `-1` means the configuration
       could not be read, which is deliberately distinct from `0`.
-    value: ${{ steps.pin.outputs.routing-domain-count || steps.check.outputs.routing-domain-count }}
+    value: ${{ steps.pin.outputs.routing-domain-count || steps.check.outputs.routing-domain-count || steps.preflight.outputs.routing-domain-count }}
   source:
     description: 'Where the domains came from: `input`, `netmap`, `dns-status` or `none`.'
-    value: ${{ steps.pin.outputs.source }}
+    value: ${{ steps.pin.outputs.source || steps.preflight.outputs.source }}
 runs:
   using: composite
   steps:
-    # Both real steps are conditional on `mode`, so a typo would skip all of
-    # them and report success with empty outputs -- the silent no-op this action
-    # exists to rule out. Validate unconditionally instead.
-    - name: Validate inputs
+    # Unconditional, because everything below it is conditional: a `mode` typo or
+    # an unsupported runner would otherwise skip every step and report success
+    # with empty outputs -- the silent no-op this action exists to rule out.
+    - name: Validate inputs and platform
+      id: preflight
       shell: bash
       env:
         TS_SPLIT_DNS_MODE: ${{ inputs.mode }}
+        TS_SPLIT_DNS_STRICT: ${{ inputs.strict }}
       run: |
         set -euo pipefail
         case "${TS_SPLIT_DNS_MODE}" in
@@ -64,11 +66,46 @@ runs:
              exit 1 ;;
         esac
 
+        # Routing domains are a systemd-resolved concept and the race being
+        # worked around is a systemd-resolved race. A macOS or Windows runner has
+        # no equivalent to configure -- Tailscale resolves tailnet names there by
+        # other means entirely -- so there is nothing this can do, and the honest
+        # answer is to say so rather than run scripts that would die on a missing
+        # `resolvectl`.
+        os="${RUNNER_OS:-$(uname -s)}"
+        why=''
+        if [ "${os}" != "Linux" ]; then
+          why="this action needs Linux with systemd-resolved; this runner is ${os}"
+        elif ! command -v resolvectl >/dev/null 2>&1; then
+          why="resolvectl is not installed, so this host is not using"
+          why="${why} systemd-resolved (a container, Alpine, or plain resolv.conf)"
+        fi
+        if [ -n "${why}" ]; then
+          {
+            echo "supported=false"
+            echo "routing-domain-count=-1"
+            echo "source=none"
+          } >> "${GITHUB_OUTPUT}"
+          # `check` is documented never to fail a job, and a non-strict caller
+          # asked not to be broken by this -- a matrix where only the Linux legs
+          # need the pin is a reasonable thing to have. Anything else is a
+          # misconfiguration: a Linux-only fix was asked for on a runner that
+          # cannot have the problem, and quietly doing nothing is how the bug
+          # this exists to fix goes unnoticed.
+          if [ "${TS_SPLIT_DNS_MODE}" = "pin" ] && [ "${TS_SPLIT_DNS_STRICT}" = "true" ]; then
+            echo "::error::${why}"
+            exit 1
+          fi
+          echo "::warning::${why}"
+          exit 0
+        fi
+        echo "supported=true" >> "${GITHUB_OUTPUT}"
+
     # Inputs are passed as environment variables rather than interpolated into
     # the script, so that a domain or hostname can never be read as shell.
     - name: Route tailnet domains through ${{ inputs.interface }}
       id: pin
-      if: inputs.mode == 'pin'
+      if: inputs.mode == 'pin' && steps.preflight.outputs.supported == 'true'
       shell: bash
       env:
         TS_SPLIT_DNS_INTERFACE: ${{ inputs.interface }}
@@ -85,7 +122,7 @@ runs:
 
     - name: Check ${{ inputs.interface }}'s split-DNS routing domains
       id: check
-      if: inputs.mode == 'check'
+      if: inputs.mode == 'check' && steps.preflight.outputs.supported == 'true'
       shell: bash
       env:
         TS_SPLIT_DNS_INTERFACE: ${{ inputs.interface }}

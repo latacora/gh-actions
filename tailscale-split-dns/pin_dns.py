@@ -66,7 +66,8 @@ ROUTE_TABLE = "52"  # the table tailscaled installs its routes into
 
 
 def run(cmd: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True)
+    """Every command this script runs goes through here; see link_dns.capture."""
+    return link_dns.capture(cmd)
 
 
 def domains_from_netmap() -> list[str]:
@@ -247,6 +248,18 @@ def main(argv: list[str] | None = None) -> int:
         """
         failures.append(msg)
         print(f"::{'error' if args.strict else 'warning'}::{msg}")
+
+    # Before anything else, because on a platform without systemd-resolved every
+    # step below is meaningless: there is no link to configure, no routing
+    # domains, and nothing to read back. Strict mode treats it as the
+    # misconfiguration it is -- asking for a Linux fix on a macOS runner -- and
+    # non-strict warns, for a matrix job where only some legs need the pin.
+    reason = link_dns.unsupported_reason()
+    if reason:
+        fail(f"cannot pin split-DNS domains: {reason}")
+        emit_output("routing-domain-count", -1)
+        emit_output("source", "none")
+        return 1 if args.strict else 0
 
     print(f"before: {iface}")
     report(iface)

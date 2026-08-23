@@ -40,12 +40,48 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 RESOLVE1 = "org.freedesktop.resolve1"
 LINK_IFACE = "org.freedesktop.resolve1.Link"
+
+
+def capture(cmd: list[str]) -> subprocess.CompletedProcess:
+    """subprocess.run, treating a missing command as a failed one.
+
+    Without this, running any of this on a macOS or Windows runner -- where
+    `resolvectl` simply does not exist -- ends in a FileNotFoundError traceback,
+    which answers the question "is the DNS configuration what we asked for" about
+    as badly as it can be answered. 127 is the shell's own status for it.
+    """
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True)
+    except (FileNotFoundError, PermissionError) as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: {exc}")
+
+
+def unsupported_reason() -> str | None:
+    """Why this host cannot be pinned, or None if it can.
+
+    Everything here is specific to Linux with systemd-resolved: routing domains
+    are a resolved concept, and the bug being worked around is a resolved
+    scope-selection race. macOS and Windows resolve tailnet names by other means
+    entirely and have no equivalent to configure, so there is nothing to do and
+    no way to do it -- and saying so is much better than a traceback or, worse,
+    a silent success.
+    """
+    system = platform.system()
+    if system != "Linux":
+        return (f"this action needs Linux with systemd-resolved; "
+                f"the runner is {system or 'an unknown platform'}")
+    if shutil.which("resolvectl") is None:
+        return ("resolvectl is not installed, so this host is not using "
+                "systemd-resolved (a container, Alpine, or plain resolv.conf)")
+    return None
 
 
 def ifindex(iface: str) -> int | None:
@@ -111,10 +147,9 @@ def _escaped_path(idx: int) -> str:
 
 def link_path(idx: int) -> str:
     """Ask resolved for the link's object path instead of constructing it."""
-    proc = subprocess.run(
+    proc = capture(
         ["busctl", "--json=short", "call", RESOLVE1, "/org/freedesktop/resolve1",
-         "org.freedesktop.resolve1.Manager", "GetLink", "i", str(idx)],
-        capture_output=True, text=True)
+         "org.freedesktop.resolve1.Manager", "GetLink", "i", str(idx)])
     if proc.returncode == 0:
         try:
             path = _unwrap(json.loads(proc.stdout))
@@ -134,10 +169,9 @@ def link_config(iface: str, show_raw: bool = False) -> dict | None:
     idx = ifindex(iface)
     if idx is None:
         return None
-    proc = subprocess.run(
+    proc = capture(
         ["busctl", "--json=short", "call", RESOLVE1, link_path(idx),
-         "org.freedesktop.DBus.Properties", "GetAll", "s", LINK_IFACE],
-        capture_output=True, text=True)
+         "org.freedesktop.DBus.Properties", "GetAll", "s", LINK_IFACE])
     if proc.returncode != 0:
         print(f"  busctl failed for {iface}: {proc.stderr.strip()}", file=sys.stderr)
         return None
@@ -195,8 +229,7 @@ def routing_domains_text(iface: str) -> set[str] | None:
     and keeps the `~`-prefixed tokens, so it does not care whether a long list
     wraps.
     """
-    proc = subprocess.run(["resolvectl", "domain", iface],
-                          capture_output=True, text=True)
+    proc = capture(["resolvectl", "domain", iface])
     if proc.returncode != 0:
         return None
     _, _, rest = proc.stdout.partition(":")
@@ -233,6 +266,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--raw", action="store_true",
                         help="also dump the raw busctl payload to stderr")
     args = parser.parse_args(argv)
+
+    # Not fatal here, unlike in pin_dns: reading is harmless, and the readings
+    # below degrade to "unreadable" on their own. But say why, because -1 with no
+    # explanation invites a hunt for a broken tailnet on a host that never had
+    # systemd-resolved in the first place.
+    reason = unsupported_reason()
+    if reason:
+        print(f"  {reason}", file=sys.stderr)
 
     if args.count:
         domains, _ = routing_domains(args.count)

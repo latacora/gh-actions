@@ -94,8 +94,9 @@ on a first-touch domain the address can arrive a moment before the route. Each
 host is resolved and checked against `ip route show table 52` in both address
 families, with retries.
 
-`mode` is validated unconditionally, because both of the steps below it are
-conditional on it — a typo would otherwise skip everything and report success.
+`mode` and the platform are validated unconditionally, because every other step
+is conditional on them — a typo, or a macOS runner, would otherwise skip
+everything and report success.
 
 Keep `strict: true`. Failing at this step is far cheaper than debugging an
 authorization error or a timeout twenty minutes into a job, and a silent no-op
@@ -143,6 +144,20 @@ passwordless `sudo` — all present on GitHub-hosted Ubuntu runners. No Python
 packages. The scripts are standalone and can be vendored if you'd rather not
 depend on this repository.
 
+The platform is checked before anything else runs, since routing domains are a
+`systemd-resolved` concept and a macOS or Windows runner has no equivalent to
+configure. On a runner that is not Linux, or is Linux without `resolvectl`, the
+action says which and stops:
+
+- `mode: pin` with `strict: true` (the default) **fails**. Asking for a
+  Linux-only fix on a runner that cannot have the problem is a misconfiguration,
+  and doing nothing quietly is how the bug this exists to fix goes unnoticed.
+- `mode: pin` with `strict: false` warns and skips, for a matrix where only some
+  legs need the pin.
+- `mode: check` warns and skips, since it never fails a job.
+
+In every skipped case `routing-domain-count` is `-1`, not `0`.
+
 ## Tests
 
 ```sh
@@ -163,8 +178,10 @@ without a tailnet.
 - **Not a fix for packet-filter bugs.** Queries that reach MagicDNS and get
   dropped produce the same `NXDOMAIN` and are unaffected by this. See
   `TS_DEBUG_FIREWALL_MODE` in upstream #173 and tailscale/tailscale#13863.
-- **Non-`systemd-resolved` hosts are out of scope**, including containers,
-  Alpine, and distributions using plain `resolv.conf`.
+- **Non-`systemd-resolved` hosts are out of scope**, including macOS and Windows
+  runners, containers, Alpine, and distributions using plain `resolv.conf`.
+  Detected and refused up front rather than attempted; see
+  [Requirements](#requirements).
 - **Only routes what the netmap advertises.** A domain missing from the tailnet's
   ACLs won't be pinned, correctly — pass `domains` if you need to override that.
 

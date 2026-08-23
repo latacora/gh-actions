@@ -347,13 +347,75 @@ class EmitOutput(unittest.TestCase):
             pin_dns.emit_output("source", "netmap")  # must not raise
 
 
+class Capture(unittest.TestCase):
+    def test_missing_command_is_a_failed_run_not_a_traceback(self):
+        proc = link_dns.capture(["tailscale-split-dns-no-such-command"])
+        self.assertEqual(proc.returncode, 127)
+        self.assertIn("no-such-command", proc.stderr)
+
+    def test_a_real_command_still_works(self):
+        self.assertEqual(link_dns.capture(["echo", "hi"]).stdout.strip(), "hi")
+
+
+class UnsupportedReason(unittest.TestCase):
+    def test_non_linux_is_unsupported(self):
+        with mock.patch.object(link_dns.platform, "system", return_value="Darwin"):
+            self.assertIn("Darwin", link_dns.unsupported_reason())
+
+    def test_linux_without_resolvectl_is_unsupported(self):
+        with mock.patch.object(link_dns.platform, "system", return_value="Linux"), \
+             mock.patch.object(link_dns.shutil, "which", return_value=None):
+            self.assertIn("resolvectl", link_dns.unsupported_reason())
+
+    def test_linux_with_resolvectl_is_supported(self):
+        with mock.patch.object(link_dns.platform, "system", return_value="Linux"), \
+             mock.patch.object(link_dns.shutil, "which",
+                               return_value="/usr/bin/resolvectl"):
+            self.assertIsNone(link_dns.unsupported_reason())
+
+
+class UnsupportedPlatform(unittest.TestCase):
+    """Running on macOS or Windows: abort up front, do not touch anything."""
+
+    def setUp(self):
+        for patcher in (mock.patch.dict(os.environ, {}, clear=True),
+                        mock.patch.object(link_dns, "unsupported_reason",
+                                          return_value="the runner is Darwin"),
+                        mock.patch.object(pin_dns, "run", self._forbidden)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _forbidden(cmd):
+        raise AssertionError(f"nothing should have run, but {cmd} did")
+
+    def test_fails_strict(self):
+        self.assertEqual(pin_dns.main(["--strict"]), 1)
+
+    def test_only_warns_without_strict(self):
+        self.assertEqual(pin_dns.main([]), 0)
+
+    def test_reports_the_count_as_unreadable_not_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "out")
+            os.environ["GITHUB_OUTPUT"] = path
+            pin_dns.main([])
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(),
+                                 "routing-domain-count=-1\nsource=none\n")
+
+
 class Main(unittest.TestCase):
     """The outcomes a caller sees: exit status, and what got installed."""
 
     def setUp(self):
-        patcher = mock.patch.dict(os.environ, {}, clear=True)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # The platform gate would abort every one of these before it started,
+        # since the tests themselves usually run on a developer's macOS laptop.
+        for patcher in (mock.patch.dict(os.environ, {}, clear=True),
+                        mock.patch.object(link_dns, "unsupported_reason",
+                                          return_value=None)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_pins_netmap_domains_and_succeeds(self):
         installed = []
