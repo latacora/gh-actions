@@ -83,8 +83,10 @@ filtering instead.
 
 With `domains` empty, the list comes from `tailscale debug netmap`'s
 `DNS.Routes`: the authoritative record of what the tailnet's ACLs grant this
-node, so it stays correct as domains are added. If the netmap can't be read it
-falls back to scraping `tailscale dns status`.
+node, so it stays correct as domains are added. `tailscale debug` is root-only
+unless someone has run `tailscale set --operator`, which on an ephemeral runner
+nobody has, so the call is retried under `sudo`. Only if both fail does it fall
+back to scraping `tailscale dns status`.
 
 `verify-hosts` closes a second gap: pinning DNS is necessary but not sufficient,
 because the connector advertises the route in response to its own resolution, so
@@ -140,6 +142,16 @@ the window between pinning and using it, the less chance of losing it.
 passwordless `sudo` — all present on GitHub-hosted Ubuntu runners. No Python
 packages. The scripts are standalone and can be vendored if you'd rather not
 depend on this repository.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tailscale-split-dns
+```
+
+Offline: every command that shells out is stubbed, so the parsing, the precedence
+between the two read paths, and the strict/non-strict outcomes are all exercised
+without a tailnet.
 
 ## Limitations
 

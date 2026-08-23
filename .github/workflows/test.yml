@@ -1,0 +1,22 @@
+name: Test
+# This repo's own tests, as opposed to the reusable workflows it publishes for
+# other repos. Everything here is offline: the tailscale-split-dns tests stub out
+# every command that shells out, so no tailnet, resolver or sudo is needed.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+permissions: {}
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # No dependencies and no packaging on purpose: the scripts have to run on a
+      # bare runner with nothing installed, since that is where they are used.
+      - run: python3 -m unittest discover -s tailscale-split-dns -v

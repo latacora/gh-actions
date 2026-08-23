@@ -75,10 +75,26 @@ def domains_from_netmap() -> list[str]:
     `DNS.Routes` maps each domain to its resolvers; a domain with a null resolver
     list still belongs here, because the entry itself is what says "this name is
     the tailnet's to answer".
+
+    `tailscale debug` is root-only unless someone has run `tailscale set
+    --operator`, which on an ephemeral runner nobody has: the unprivileged call
+    fails with "debug access denied". So retry under sudo, which this script
+    already needs for resolvectl, rather than falling through to scraping text --
+    the netmap is the authoritative list and the fallback is a regex over output
+    written for humans.
     """
-    proc = run(["tailscale", "debug", "netmap"])
-    if proc.returncode != 0:
-        print(f"  tailscale debug netmap failed: {proc.stderr.strip()}", file=sys.stderr)
+    attempts = (["tailscale", "debug", "netmap"],
+                ["sudo", "tailscale", "debug", "netmap"])
+    errors = []
+    for cmd in attempts:
+        proc = run(cmd)
+        if proc.returncode == 0:
+            break
+        errors.append(f"  {' '.join(cmd)} failed: {proc.stderr.strip()}")
+    else:
+        # Only now is it news: a failure that the next attempt recovers from
+        # would otherwise read as the cause of whatever happens later.
+        print("\n".join(errors), file=sys.stderr)
         return []
     try:
         routes = (json.loads(proc.stdout).get("DNS") or {}).get("Routes") or {}
