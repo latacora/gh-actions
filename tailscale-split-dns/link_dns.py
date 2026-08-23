@@ -22,10 +22,17 @@ Usage:
   link_dns.py                     dump every link's config as JSON
   link_dns.py --count IFACE       print the number of routing domains on IFACE,
                                   or -1 if the configuration could not be read
+  link_dns.py --domains IFACE     print IFACE's routing domains, one per line
 
 `--count` distinguishes -1 from 0 deliberately: "the query failed" and "the link
 has no routing domains" must not collapse into one number, or a broken probe is
 indistinguishable from a broken configuration.
+
+When D-Bus cannot be read at all, `routing_domains` falls back to `resolvectl
+domain IFACE`, whose output is one line per link rather than the columnised,
+continuation-wrapped block that `resolvectl status` produces. That is still text
+parsing, so it is the second choice -- but a second reading beats no reading,
+because "unreadable" is what turns a failed pin into a silent one.
 """
 
 from __future__ import annotations
@@ -168,6 +175,48 @@ def link_config(iface: str, show_raw: bool = False) -> dict | None:
     }
 
 
+def normalise(domain: str) -> str:
+    """A domain in the form domains are compared in: no `~`, no trailing dot, lowercase.
+
+    DNS names are case-insensitive, resolvectl takes `~domain` but stores and
+    prints `domain`, and the netmap's names carry a trailing dot. Comparing
+    unnormalised strings would report a correctly installed domain as missing.
+    """
+    return domain.lstrip("~").rstrip(".").lower()
+
+
+def routing_domains_text(iface: str) -> set[str] | None:
+    """Read a link's routing domains from `resolvectl domain IFACE`.
+
+    Returns None if the command fails, which is distinct from an empty set: a
+    link with no routing domains is a valid, and diagnostic, reading.
+
+    Parsing takes everything after the first colon of `Link 5 (tailscale0): ~a ~b`
+    and keeps the `~`-prefixed tokens, so it does not care whether a long list
+    wraps.
+    """
+    proc = subprocess.run(["resolvectl", "domain", iface],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return None
+    _, _, rest = proc.stdout.partition(":")
+    return {normalise(token) for token in rest.split() if token.startswith("~")}
+
+
+def routing_domains(iface: str) -> tuple[set[str] | None, str | None]:
+    """A link's routing domains and where the reading came from.
+
+    `(None, None)` means neither D-Bus nor resolvectl could be read at all.
+    """
+    cfg = link_config(iface)
+    if cfg is not None:
+        return {normalise(d) for d in cfg["routing_domains"]}, "d-bus"
+    text = routing_domains_text(iface)
+    if text is not None:
+        return text, "resolvectl"
+    return None, None
+
+
 def interfaces() -> list[str]:
     try:
         return sorted(p.name for p in Path("/sys/class/net").iterdir())
@@ -179,13 +228,24 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--count", metavar="IFACE",
                         help="print IFACE's routing-domain count, or -1 if unreadable")
+    parser.add_argument("--domains", metavar="IFACE",
+                        help="print IFACE's routing domains, one per line")
     parser.add_argument("--raw", action="store_true",
                         help="also dump the raw busctl payload to stderr")
     args = parser.parse_args(argv)
 
     if args.count:
-        cfg = link_config(args.count, show_raw=args.raw)
-        print(cfg["routing_domain_count"] if cfg else -1)
+        domains, _ = routing_domains(args.count)
+        print(-1 if domains is None else len(domains))
+        return 0
+    if args.domains:
+        domains, source = routing_domains(args.domains)
+        if domains is None:
+            print(f"  could not read {args.domains}'s DNS configuration", file=sys.stderr)
+            return 1
+        print(f"  read from {source}", file=sys.stderr)
+        for domain in sorted(domains):
+            print(domain)
         return 0
     out = [cfg for iface in interfaces()
            if iface != "lo" and (cfg := link_config(iface, show_raw=args.raw)) is not None]

@@ -49,6 +49,21 @@ outputs:
 runs:
   using: composite
   steps:
+    # Both real steps are conditional on `mode`, so a typo would skip all of
+    # them and report success with empty outputs -- the silent no-op this action
+    # exists to rule out. Validate unconditionally instead.
+    - name: Validate inputs
+      shell: bash
+      env:
+        TS_SPLIT_DNS_MODE: ${{ inputs.mode }}
+      run: |
+        set -euo pipefail
+        case "${TS_SPLIT_DNS_MODE}" in
+          pin|check) ;;
+          *) echo "::error::mode must be 'pin' or 'check', got '${TS_SPLIT_DNS_MODE}'"
+             exit 1 ;;
+        esac
+
     # Inputs are passed as environment variables rather than interpolated into
     # the script, so that a domain or hostname can never be read as shell.
     - name: Route tailnet domains through ${{ inputs.interface }}

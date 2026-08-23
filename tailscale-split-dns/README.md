@@ -64,6 +64,9 @@ Run `link_dns.py` to tell that apart from the other bugs that share the symptom
 - run: python3 link_dns.py    # every link's typed resolve1 config, as JSON
 ```
 
+`link_dns.py --domains tailscale0` prints just that link's routing domains, and
+`--count` prints how many, or `-1` if neither read path worked.
+
 `routing_domain_count: 0` with `default_route: true` on both links is this bug.
 Routing domains present and lookups still failing is *not* — look at packet
 filtering instead.
@@ -86,11 +89,25 @@ falls back to scraping `tailscale dns status`.
 `verify-hosts` closes a second gap: pinning DNS is necessary but not sufficient,
 because the connector advertises the route in response to its own resolution, so
 on a first-touch domain the address can arrive a moment before the route. Each
-host is resolved and checked against `ip route show table 52`, with retries.
+host is resolved and checked against `ip route show table 52` in both address
+families, with retries.
+
+`mode` is validated unconditionally, because both of the steps below it are
+conditional on it — a typo would otherwise skip everything and report success.
 
 Keep `strict: true`. Failing at this step is far cheaper than debugging an
 authorization error or a timeout twenty minutes into a job, and a silent no-op
-is indistinguishable from the bug this exists to fix.
+is indistinguishable from the bug this exists to fix. In `strict` mode the step
+fails if any requested domain is missing from the link afterwards, if the
+configuration cannot be read back at all, or if a `verify-hosts` entry resolves
+to an unrouted address.
+
+The read-back compares the **set** of requested domains against what the link
+reports, not just the count: a nonempty list proves nothing, since it may hold
+domains `tailscaled` installed for its own reasons, or the subset left behind if
+something rewrote the list in between. It is read from
+`org.freedesktop.resolve1.Link` over D-Bus, falling back to `resolvectl domain
+<interface>`; only if both fail is the pin treated as unverifiable.
 
 ## Outputs
 

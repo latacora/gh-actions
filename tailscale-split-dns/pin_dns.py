@@ -118,31 +118,48 @@ def install(iface: str, domains: list[str]) -> subprocess.CompletedProcess:
     return run(["sudo", "resolvectl", "domain", iface] + [f"~{d}" for d in domains])
 
 
-def report(iface: str) -> dict | None:
+def report(iface: str) -> tuple[set[str] | None, str | None]:
+    """Print the link's DNS configuration, and return its routing domains.
+
+    Prefers D-Bus, which also carries DefaultRoute and the resolver in use, and
+    falls back to `resolvectl domain` for the domain list alone. `(None, None)`
+    means the configuration could not be read at all.
+    """
     cfg = link_dns.link_config(iface)
-    if cfg is None:
-        print(f"  could not read {iface}'s DNS configuration", file=sys.stderr)
-        return None
-    print(f"  {iface}: {cfg['routing_domain_count']} routing domain(s), "
-          f"DefaultRoute={cfg['default_route']}, "
-          f"server={cfg['current_dns_server']}")
-    return cfg
+    if cfg is not None:
+        print(f"  {iface}: {cfg['routing_domain_count']} routing domain(s), "
+              f"DefaultRoute={cfg['default_route']}, "
+              f"server={cfg['current_dns_server']}")
+        return {link_dns.normalise(d) for d in cfg["routing_domains"]}, "d-bus"
+    installed = link_dns.routing_domains_text(iface)
+    if installed is not None:
+        print(f"  {iface}: {len(installed)} routing domain(s), read via resolvectl "
+              f"because D-Bus was unreadable")
+        return installed, "resolvectl"
+    print(f"  could not read {iface}'s DNS configuration", file=sys.stderr)
+    return None, None
 
 
 def routed_prefixes() -> list:
-    """Prefixes tailscaled has installed, so a resolved address can be checked."""
-    proc = run(["ip", "route", "show", "table", ROUTE_TABLE])
-    if proc.returncode != 0:
-        return []
+    """Prefixes tailscaled has installed, so a resolved address can be checked.
+
+    Both families: `ip route` shows only IPv4 unless asked for inet6, and a
+    connector that resolved a AAAA record installs an IPv6 route, so checking
+    only IPv4 would call a perfectly routed address unrouted.
+    """
     prefixes = []
-    for line in proc.stdout.splitlines():
-        token = line.split()[0] if line.split() else ""
-        if token in ("default", "throw", "unreachable"):
+    for family in ("-4", "-6"):
+        proc = run(["ip", family, "route", "show", "table", ROUTE_TABLE])
+        if proc.returncode != 0:
             continue
-        try:
-            prefixes.append(ipaddress.ip_network(token, strict=False))
-        except ValueError:
-            continue
+        for line in proc.stdout.splitlines():
+            token = line.split()[0] if line.split() else ""
+            if token in ("default", "throw", "unreachable", "blackhole", "prohibit"):
+                continue
+            try:
+                prefixes.append(ipaddress.ip_network(token, strict=False))
+            except ValueError:
+                continue
     return prefixes
 
 
@@ -166,10 +183,13 @@ def verify_host(host: str, attempts: int = 5, delay: float = 2.0) -> tuple[bool,
         prefixes = routed_prefixes()
         for addr in sorted(addrs):
             try:
-                parsed = ipaddress.ip_address(addr)
+                parsed = ipaddress.ip_address(addr.split("%")[0])  # drop any zone id
             except ValueError:
                 continue
-            if any(parsed in prefix for prefix in prefixes):
+            # Compare version explicitly: containment across families is not a
+            # meaningful question, and asking it is an error in some Pythons.
+            if any(parsed.version == prefix.version and parsed in prefix
+                   for prefix in prefixes):
                 return True, f"{addr} (routed via table {ROUTE_TABLE})"
             last = f"{addr} has no route in table {ROUTE_TABLE}"
         if attempt + 1 < attempts:
@@ -237,17 +257,27 @@ def main(argv: list[str] | None = None) -> int:
         fail(f"resolvectl domain {iface} failed: {proc.stderr.strip()}")
 
     print(f"after: {iface}")
-    cfg = report(iface)
-    count = cfg["routing_domain_count"] if cfg else -1
-    emit_output("routing-domain-count", count)
+    installed, _ = report(iface)
+    emit_output("routing-domain-count", -1 if installed is None else len(installed))
 
-    if count == 0:
-        fail(f"{iface} still has no routing domains after pinning; lookups for "
-             f"tailnet domains will keep racing the default interface")
-    elif count == -1:
-        # Distinct from 0 on purpose: the pin may well be in place and only the
-        # read-back is broken. Do not fail the job on an unreadable probe.
-        print(f"::warning::could not read {iface} back; whether the pin took is unknown")
+    if installed is None:
+        # Distinct from "zero domains installed", but still a failure: a pin
+        # that cannot be verified is indistinguishable from one that never
+        # happened, and passing here is how the original bug goes unnoticed. Two
+        # independent read paths have to fail to reach this.
+        fail(f"could not read {iface}'s DNS configuration back through either "
+             f"D-Bus or resolvectl, so whether the pin took is unknown")
+    else:
+        # Compare the requested set, not just the count. A nonempty list proves
+        # nothing: it may hold domains tailscaled installed for its own reasons,
+        # or the subset left behind if the list was rewritten between installing
+        # and reading it back.
+        missing = sorted({link_dns.normalise(d) for d in domains} - installed)
+        if missing:
+            shown = ", ".join(missing[:5]) + (" …" if len(missing) > 5 else "")
+            fail(f"{len(missing)} of {len(domains)} requested domain(s) are not "
+                 f"routing domains on {iface} after pinning ({shown}); lookups "
+                 f"for them will keep racing the default interface")
 
     for host in [h for h in re.split(r"[\s,]+", args.verify_hosts) if h]:
         ok, detail = verify_host(host)
