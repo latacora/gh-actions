@@ -1,0 +1,91 @@
+name: 'Tailscale split DNS'
+description: >-
+  Route a tailnet's split-DNS domains through the Tailscale interface, so App
+  Connector and internal names resolve via MagicDNS instead of racing the
+  runner's default resolver. Works around tailscale/github-action#282.
+inputs:
+  mode:
+    description: >-
+      `pin` installs the routing domains. `check` only reports how many are
+      currently installed, for use in an `if: always()` step after the work that
+      depended on them. `check` never fails the job.
+    required: false
+    default: 'pin'
+  interface:
+    description: 'The Tailscale link to configure.'
+    required: false
+    default: 'tailscale0'
+  domains:
+    description: >-
+      Explicit domains to route, whitespace- or comma-separated. Leave empty to
+      read them from the netmap, which is what the tailnet's ACLs actually grant
+      this node and stays correct as domains are added.
+    required: false
+    default: ''
+  verify-hosts:
+    description: >-
+      Optional hosts to check, after pinning, resolve to an address the tailnet
+      routes. Catches the case where DNS is pinned but the connector has not
+      injected the route yet.
+    required: false
+    default: ''
+  strict:
+    description: >-
+      Fail the job if the domains cannot be installed, do not read back, or a
+      `verify-hosts` entry resolves to an unrouted address. Recommended: failing
+      here is far cheaper than debugging an authorization error or timeout later
+      in the job, and a silent no-op is indistinguishable from the bug.
+    required: false
+    default: 'true'
+outputs:
+  routing-domain-count:
+    description: >-
+      Routing domains on the interface afterwards. `-1` means the configuration
+      could not be read, which is deliberately distinct from `0`.
+    value: ${{ steps.pin.outputs.routing-domain-count || steps.check.outputs.routing-domain-count }}
+  source:
+    description: 'Where the domains came from: `input`, `netmap`, `dns-status` or `none`.'
+    value: ${{ steps.pin.outputs.source }}
+runs:
+  using: composite
+  steps:
+    # Inputs are passed as environment variables rather than interpolated into
+    # the script, so that a domain or hostname can never be read as shell.
+    - name: Route tailnet domains through ${{ inputs.interface }}
+      id: pin
+      if: inputs.mode == 'pin'
+      shell: bash
+      env:
+        TS_SPLIT_DNS_INTERFACE: ${{ inputs.interface }}
+        TS_SPLIT_DNS_DOMAINS: ${{ inputs.domains }}
+        TS_SPLIT_DNS_VERIFY_HOSTS: ${{ inputs.verify-hosts }}
+        TS_SPLIT_DNS_STRICT: ${{ inputs.strict }}
+      run: |
+        set -euo pipefail
+        args=(--interface "${TS_SPLIT_DNS_INTERFACE}"
+              --domains "${TS_SPLIT_DNS_DOMAINS}"
+              --verify-hosts "${TS_SPLIT_DNS_VERIFY_HOSTS}")
+        if [ "${TS_SPLIT_DNS_STRICT}" = "true" ]; then args+=(--strict); fi
+        python3 "${GITHUB_ACTION_PATH}/pin_dns.py" "${args[@]}"
+
+    - name: Check ${{ inputs.interface }}'s split-DNS routing domains
+      id: check
+      if: inputs.mode == 'check'
+      shell: bash
+      env:
+        TS_SPLIT_DNS_INTERFACE: ${{ inputs.interface }}
+      run: |
+        set -euo pipefail
+        n=$(python3 "${GITHUB_ACTION_PATH}/link_dns.py" --count "${TS_SPLIT_DNS_INTERFACE}")
+        echo "routing-domain-count=${n}" >> "${GITHUB_OUTPUT}"
+        echo "routing domains on ${TS_SPLIT_DNS_INTERFACE}: ${n}"
+        case "${n}" in
+          -1) echo "::warning::could not read ${TS_SPLIT_DNS_INTERFACE}'s DNS" \
+                "configuration; whether the split-DNS routing domains are in" \
+                "place is unknown" ;;
+           0) echo "::warning::${TS_SPLIT_DNS_INTERFACE} has no split-DNS routing" \
+                "domains, so lookups for tailnet domains raced the default" \
+                "interface; any name-resolution or authorization failures above" \
+                "are expected" ;;
+           *) echo "split-DNS routing domains intact" ;;
+        esac
